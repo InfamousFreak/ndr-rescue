@@ -17,7 +17,7 @@ The rules were tuned on the 300 samples, so unseen conversations will score lowe
 
 | # | Check | Status | Tests |
 |---|---|---|---|
-| 1 | Eval API contract and env flag | Pass locally | `test_eval_contract.py` |
+| 1 | Eval API contract and env flag | Pass, also on the live site | `test_eval_contract.py` |
 | 2 | Each TMS key used only for its own chats | Pass | `test_tenants.py` |
 | 3 | Lost write response never double books | Pass | `test_dropped_and_throttled.py`, `test_tms.py` |
 | 4 | 30 requests a minute limit | Pass | `test_dropped_and_throttled.py` |
@@ -34,7 +34,7 @@ The rules were tuned on the 300 samples, so unseen conversations will score lowe
 ### 1. Eval API contract and env flag
 - **Checked:** both endpoints return the agreed shapes, and the reply comes after the TMS write.
 - **Fixed:** `ENABLE_EVAL_HOOKS=true` is accepted; disabled hooks always return 404; bad keys, AWBs and very long messages are rejected.
-- **Live:** all hook checks passed against a local server and the real sandbox.
+- **Live:** all 8 hook checks passed on the deployed site (https://ndr-rescue-zv1f.onrender.com) with the flag on.
 
 ### 2. One TMS key per conversation
 - **Checked:** replies and background retries use the key the chat was started with, never the server's own.
@@ -82,7 +82,7 @@ The rules were tuned on the 300 samples, so unseen conversations will score lowe
 
 ## What has not been checked
 
-- **The deployed site.** Live checks ran on a local server against the real sandbox.
+- **The deployed site** beyond the hook checks. The other live checks ran on a local server against the real sandbox.
 - **Re-running live checks.** The hook and 10-chat runs were made before the fixes for checks 5 to 10. All automated tests passed after those fixes.
 - **The webhook** with a real TMS event.
 - **Hindi and Tamil wording** by a native speaker.

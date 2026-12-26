@@ -4,7 +4,9 @@ When a cash-on-delivery parcel fails to deliver, this app chats with the custome
 
 The customer chat is a **web page that looks like a messaging app**. It is not connected to real WhatsApp.
 
-Discovery notes: [docs/discovery.md](docs/discovery.md)
+**Live:** https://ndr-rescue-zv1f.onrender.com/console (password shared with the submission). The free server sleeps when idle, so the first load can take a minute.
+
+Discovery notes: [docs/discovery.md](docs/discovery.md). Security checks: [docs/security_checks.md](docs/security_checks.md)
 
 ## Try it (2 minutes)
 
