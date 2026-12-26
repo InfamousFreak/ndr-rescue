@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from . import brands, config, costs, runtime
+from . import agent, brands, config, costs, nlu, runtime
 from .chat import STATIC, found
 from .tms import TMSError, TMSUnavailable
 
@@ -164,8 +164,13 @@ class OpsMessage(BaseModel):
 @router.post("/api/ops/conversations/{cid}/messages")
 async def say(cid: str, body: OpsMessage):
     async with runtime.lock(cid):
-        if found(cid)["status"] != "human":
+        conv = found(cid)
+        if conv["status"] != "human":
             raise HTTPException(409, "Take over the conversation first")
+        if runtime.store.is_opted_out(conv["tenant"], agent.phone_hash(conv["ndr"])):
+            raise HTTPException(409, "Customer opted out")
+        if nlu.is_money_ask(body.text):
+            raise HTTPException(422, "Messages cannot mention refunds, discounts or offers")
         runtime.store.add_message(cid, "ops", body.text)
     return {"ok": True}
 

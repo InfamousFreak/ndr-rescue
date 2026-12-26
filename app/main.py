@@ -1,4 +1,6 @@
 import asyncio
+import logging
+import re
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -7,6 +9,20 @@ from pydantic import BaseModel, Field
 
 from . import chat, config, console, intake, runtime
 from .tms import TMSError, TMSUnavailable
+
+
+class Redact(logging.Filter):
+    """Access logs: no query strings (console search has names), webhook secret or full chat ids."""
+    def filter(self, record):
+        if isinstance(record.args, tuple) and len(record.args) == 5:
+            client, method, path, version, status = record.args
+            path = re.sub(r"(/webhooks/tms/)[^/]+", r"\1***", path.split("?")[0])
+            path = re.sub(r"([0-9a-f]{6})[0-9a-f]{26}", r"\1***", path)
+            record.args = (client, method, path, version, status)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(Redact())
 
 
 @asynccontextmanager

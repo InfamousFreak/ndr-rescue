@@ -1,5 +1,6 @@
 """Conversation flow. State lives in conv["state"]; every change to the TMS needs a yes (except STOP)."""
 import hashlib
+import re
 from datetime import datetime, timedelta, timezone
 
 from . import brands, llm, nlu, pii, writeback
@@ -67,9 +68,20 @@ async def reply(store, tms, conv, text):
         blocked = state.get("pending", {}).get("action")
         if blocked and not brands.allows(store, conv["ndr"].get("brand", ""), blocked):
             out = hand_over(store, conv, blocked)
+        out = safe(store, conv, out)
     finally:
         store.save_state(conv["id"], state)
     return [out]
+
+
+def safe(store, conv, out):
+    """Last check on anything going out: our text may carry words the customer typed (an address)."""
+    if not nlu.is_money_ask(re.sub(r"https?://\S+", "", out)):
+        return out
+    for name in ("pending", "address", "draft"):  # never save it to the TMS either
+        conv["state"].pop(name, None)
+    store.add_event(conv["tenant"], conv["awb"], "reply_blocked", "money words")
+    return say(conv, "no_promise")
 
 
 def set_status(store, conv, status):
@@ -88,6 +100,8 @@ def hand_over(store, conv, action):
 async def opt_out(store, tms, conv):
     store.opt_out(conv["tenant"], phone_hash(conv["ndr"]))  # remember first, even if the TMS is down
     store.add_event(conv["tenant"], conv["awb"], "opted_out")
+    for name in ("pending", "draft", "address", "want_landmark", "after_address"):
+        conv["state"].pop(name, None)  # nothing is left waiting for an answer
     await writeback.execute(store, tms, conv, "opt_out", {})
     set_status(store, conv, "opted_out")
     conv["state"]["outcome"] = "opt_out"
@@ -127,6 +141,9 @@ async def understand(store, conv, text):
         return found
     if nlu.looks_like_address(text):  # never send addresses to a third party
         return {"intent": "address", "address": {"line1": text.strip(" .।")}}
+    # in an address conversation any unrecognised text may be part of an address: keep it here
+    if conv["ndr"]["reason_code"] == "ADDRESS_ISSUE" or conv["state"].get("address"):
+        return {"intent": "unclear"}
     pending = conv["state"].get("pending", {}).get("action", "nothing")
     found = await llm.classify(pii.mask(text, conv["ndr"]),
                                f"today is {today():%A %d %B %Y} in India, "
@@ -152,7 +169,7 @@ async def handle(store, tms, conv, text):
     pending = state.get("pending")
     if state.pop("want_landmark", False) and state.get("address"):
         address = nlu.parse_address(text)
-        if not address.get("pincode") and not nlu.is_refusal(text):
+        if not address.get("pincode") and not nlu.is_refusal(text) and not nlu.is_money_ask(text):
             if not nlu.has(text, r"^\W*(none|no|nahi|नहीं|இல்லை)\W*$"):
                 state["address"]["landmark"] = address.get("landmark") or text.strip(" .।")[:80]
             state["landmark_asked"] = True

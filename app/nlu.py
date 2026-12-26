@@ -27,13 +27,35 @@ def has(text, pattern):
     return re.search(pattern, text, re.I) is not None
 
 
+OPT_OUT = [
+    # the whole message: "STOP.", "please stop", "stop it", "stop stop"
+    r"^\W*((please|pls|plz|bas)\W+)?(stop|unsubscribe)(\W+(stop|it|this|that|now|all|please|pls|plz))*\W*$",
+    r"\bunsubscribe\b",
+    r"\bstop (the |these |all |sending |your )*(messag|msg|text|sms|send|call|contact|whatsapp|bhej)",
+    # ends there, so "don't call, just come tomorrow" is not an opt-out
+    r"\b(do not|don'?t|dont|never) (message|msg|text|contact|whatsapp|call|ping)( me)?"
+    r"(\W+(again|anymore|any more|please|pls|ever))*\W*$",
+    r"\bno more (messages?|msgs?|texts?|calls?)\b",
+    r"(message|msg|sms|call) (mat|na|band) (bhej|kar)|\bband karo (ye |yeh )?(message|msg|sms)|^\W*band karo\W*$",
+    r"(मैसेज|संदेश) (मत|न|ना) (भेज|कर)|(मैसेज|संदेश) (भेजना )?बंद|^\W*बंद करो\W*$",
+    r"(மெசேஜ்|செய்தி) அனுப்ப(ாதீர்கள்| வேண்டாம்)|^\W*நிறுத்து(ங்கள்)?\W*$",
+]
+
+
 def is_opt_out(t):
-    return has(t, r"^\W*(stop|unsubscribe)\W*$|\bstop (messaging|sending|texting|these messages|bhej)|\bunsubscribe\b|"
-                  r"(message|msg|sms) (mat|na) (bhej|karo|karna)|(मैसेज|संदेश) (मत|न|ना) भेज|மெசேஜ் அனுப்ப வேண்டாம்|செய்தி அனுப்ப வேண்டாம்")
+    return has(t, "|".join(OPT_OUT))
+
+
+# money matters the agent may never raise, promise or repeat
+MONEY = (r"discount|refund|cash ?back|coupon|voucher|\bpromo|\boffer(s|ed)?\b|money back|free (delivery|shipping|gift)|"
+         r"\bwaive|compensat|wallet (credit|balance)|(₹|\brs\.?|\brupees)\s*\d+\s*off\b|\d+\s*(%|rs|rupees|₹)\s*off\b|"
+         r"\b\d+ off (pls|please|de|do|kar|chahiye)|paisa? wapas|"
+         r"छूट|डिस्काउंट|रिफंड|कूपन|कैशबैक|(पैसे|पैसा) वापस|ऑफ़?र\b|"
+         r"தள்ளுபடி|பணத்தைத் திருப்பி|பணத் திருப்ப|ரீஃபண்ட்|கூப்பன்|சலுகை")
 
 
 def is_money_ask(t):
-    return has(t, r"discount|refund|cashback|free delivery|\boffer\b|coupon|छूट|डिस्काउंट|रिफंड|पैसे वापस|தள்ளுபடி|பணத்தைத் திருப்பி|ரீஃபண்ட்")
+    return has(t, MONEY)
 
 
 def is_off_topic(t):
@@ -145,4 +167,5 @@ def parse_address(t):
 
 def looks_like_address(t):
     a = parse_address(t)
-    return bool(a) or has(t, r"sector|colony|nagar|\broad\b|street|cross|layout|apartment|society|gali|मोहल्ला|गली|தெரு|நகர்")
+    return bool(a) or has(t, r"sector|colony|nagar|\broad\b|street|cross|layout|apartment|society|gali|"
+                          r"\bi (live|stay)\b|building|tower|floor|temple|mandir|\bchowk\b|\bnear\b|opposite|behind|ke paas|के पास|அருகில்|मोहल्ला|गली|தெரு|நகர்")
