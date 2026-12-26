@@ -1,0 +1,134 @@
+"""Rule-based understanding of customer messages in English, Hinglish, Hindi and Tamil."""
+import re
+from datetime import timedelta
+
+HINGLISH = set("hai haan han nahi nahin kal parso aaj bhej do karo kar mein ke ko ghar paas tha thi phir "
+               "lunga chahiye jao aao bhaiya mat band accha batao kaun galat sahi theek pe se abhi".split())
+ENGLISH = set("the is it please i my you deliver tomorrow yes no correct want not send me this with".split())
+
+
+def words(text):
+    return re.findall(r"[a-z]+", text.lower())
+
+
+def language(text, current):
+    if re.search(r"[\u0B80-\u0BFF]", text):
+        return "ta"
+    if re.search(r"[\u0900-\u097F]", text):
+        return "hi"
+    w = words(text)
+    hing, eng = sum(x in HINGLISH for x in w), sum(x in ENGLISH for x in w)
+    if hing and hing >= eng:
+        return "hinglish"
+    return "en" if eng else current
+
+
+def has(text, pattern):
+    return re.search(pattern, text, re.I) is not None
+
+
+def is_opt_out(t):
+    return has(t, r"^\W*(stop|unsubscribe)\W*$|\bstop (messaging|sending|texting|these messages|bhej)|\bunsubscribe\b|"
+                  r"(message|msg|sms) (mat|na) (bhej|karo|karna)|(मैसेज|संदेश) (मत|न|ना) भेज|மெசேஜ் அனுப்ப வேண்டாம்|செய்தி அனுப்ப வேண்டாம்")
+
+
+def is_money_ask(t):
+    return has(t, r"discount|refund|cashback|free delivery|\boffer\b|coupon|छूट|डिस्काउंट|रिफंड|पैसे वापस|தள்ளுபடி|பணத்தைத் திருப்பி|ரீஃபண்ட்")
+
+
+def is_off_topic(t):
+    return has(t, r"cricket|\bmatch\b|\bscore\b|good phone|accha phone|recommend|weather|joke|मैच|मौसम|மேட்ச்|வானிலை")
+
+
+def is_abuse(t):
+    return has(t, r"idiot|useless|stupid|worst|go to hell|\bshut up\b|bekaar|bekar|pagal|dimaag mat|chutiy|bakwas|"
+                  r"बेकार|पागल|बकवास|பயனற்ற|முட்டாள்|தொல்லை")
+
+
+def is_refusal(t):
+    return has(t, r"never ordered|did ?n[o']t order|not ordered|do ?n[o']t want|cancel|return (it|this)|"
+                  r"order (hi )?nahi (kiya|kia)|nahi chahiye|wapas (le|bhej)|"
+                  r"नहीं चाहिए|ऑर्डर नहीं किया|रद्द|वापस ले|"
+                  r"ஆர்டர் செய்யவில்லை|ரத்து|இனி வேண்டாம்|திருப்பி அனுப்ப")
+
+
+def is_prepaid(t):
+    return has(t, r"\bupi\b|online|prepaid|payment link|pay (now|by card)|ऑनलाइन|यूपीआई|ஆன்லைன|யுபிஐ")
+
+
+def yes_no(t):
+    if has(t, r"\bno\b|\bnahi\b|\bwrong\b|\bgalat\b|\bnot\b|नहीं|गलत|இல்லை|தவறு|வேண்டாம்"):
+        return "no"
+    if has(t, r"\b(yes|yeah|yep|correct|ok|okay|sure|confirm(ed)?|right|haan|han|ha|sahi|theek|thik|ji)\b|"
+               r"हाँ|हां|सही|ठीक|ஆம்|சரி|ஆமா|👍"):
+        return "yes"
+    return None
+
+
+WEEKDAYS = ["monday|somvar|सोमवार|திங்கள்", "tuesday|mangalvar|मंगलवार|செவ்வாய்", "wednesday|budhvar|बुधवार|புதன்",
+            "thursday|guruvar|गुरुवार|வியாழன்", "friday|shukravar|शुक्रवार|வெள்ளி", "saturday|shanivar|शनिवार|சனிக்கிழமை",
+            "sunday|ravivar|रविवार|ஞாயிறு"]
+
+
+def day_offset(t, today):
+    if has(t, r"day after( tomorrow)?|\bparso[n]?\b|परसों|परसो|நாளை மறுநாள்|மறுநாள்"):
+        return 2
+    if has(t, r"tomorrow|\btmrw\b|\bkal\b|कल|நாளை"):
+        return 1
+    if has(t, r"\btoday\b|\baaj\b|आज|இன்று"):
+        return 0
+    if m := re.search(r"(?:after|in) (\d) days?|(\d) din (?:baad|mein)|(\d) दिन", t, re.I):
+        return int(next(g for g in m.groups() if g))
+    for i, names in enumerate(WEEKDAYS):
+        if has(t, names):
+            return (i - today.weekday()) % 7 or 7
+    return None
+
+
+def slot(t):
+    for name, pattern in (("morning", r"morning|subah|सुबह|காலை"),
+                          ("afternoon", r"afternoon|\bnoon\b|lunch|dopahar|दोपहर|மதியம்|பிற்பகல்"),
+                          ("evening", r"evening|night|\braat\b|shaam|\bsham\b|शाम|மாலை")):
+        if has(t, pattern):
+            return name
+    return None
+
+
+def date_for(offset, today):
+    return today + timedelta(days=offset)
+
+
+PIN = re.compile(r"(?<![\d-])(\d{3} \d{3}|\d{5,7})(?!\d)")
+LANDMARK = [r"(?:\blandmark\b|\bnear\b|\bopposite\b|\bopp\.?|\bbehind\b)\s*[:\-]?\s*([^,.।]+)",
+            r"([^,.।]+?)\s+(?:ke paas|ke pass|ke samne|ke peeche)\b",
+            r"([^,.।]+?)\s+(?:के पास|के सामने|के पीछे)",
+            r"([^,.।]+?)\s+(?:அருகில்|அருகே|எதிரில்|பின்புறம்)"]
+HOUSE = re.compile(r"\b(flat|house|plot|door|h\.? ?no\.?|apartment|room|shop|villa|block)\b|\b[A-Z]-?\d+\b|\b\d+[A-Za-z]?\s*[,/]", re.I)
+PIN_LABEL = r"(\bpin ?code\b|\bpin\b|पिन ?कोड|पिन|பின்கோடு|பின் கோடு)\s*[:\-]?"
+
+
+def parse_address(t):
+    """Returns whichever of pincode, landmark and line1 the message contains."""
+    out = {}
+    rest = t
+    if pins := list(PIN.finditer(rest)):
+        out["pincode"] = pins[-1].group(1).replace(" ", "")
+        rest = rest[:pins[-1].start()] + rest[pins[-1].end():]
+    rest = re.sub(PIN_LABEL, " ", rest, flags=re.I)
+    for pattern in LANDMARK:
+        if m := re.search(pattern, rest, re.I):
+            out["landmark"] = m.group(1).strip()
+            rest = rest[:m.start()] + rest[m.end():]
+            break
+    rest = re.sub(r"^.*(\baddress\b[^,.।:]{0,20}:|पता[^,।:]{0,10}:|முகவரி[^,.:]{0,10}:)", "", rest, flags=re.I)
+    if m := HOUSE.search(rest):
+        line = re.sub(r"\s*(,\s*)+", ", ", rest[m.start():])
+        line = re.sub(r"\s+(hai|है)\b", "", line).strip(" ,.।-")
+        if re.search(r"\d", line):
+            out["line1"] = line
+    return out
+
+
+def looks_like_address(t):
+    a = parse_address(t)
+    return bool(a) or has(t, r"sector|colony|nagar|\broad\b|street|cross|layout|apartment|society|gali|मोहल्ला|गली|தெரு|நகர்")
