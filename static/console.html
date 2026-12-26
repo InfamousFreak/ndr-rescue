@@ -1,0 +1,157 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NDR rescue: ops console</title>
+<style>
+  *{box-sizing:border-box;margin:0}
+  body{font:14px/1.45 system-ui,sans-serif;background:#f6f7f9;color:#17202a;padding:16px;max-width:1400px;margin:auto}
+  h1{font-size:18px;margin-bottom:12px}
+  h2{font-size:14px;margin:12px 0 6px}
+  .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .card{background:#fff;border:1px solid #e2e5ea;border-radius:8px;padding:12px}
+  #metrics .card{min-width:120px;flex:1}
+  #metrics b{display:block;font-size:22px;font-variant-numeric:tabular-nums}
+  #metrics span{color:#5b6573;font-size:12px}
+  select,input,button{font:inherit;padding:6px 10px;border:1px solid #cfd4dc;border-radius:6px;background:#fff}
+  button{cursor:pointer}
+  button.primary{background:#0b5cad;border-color:#0b5cad;color:#fff}
+  .filters{margin:12px 0}
+  .grid{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:12px;align-items:start}
+  @media(max-width:900px){.grid{grid-template-columns:minmax(0,1fr)}}
+  .scroll{overflow:auto;max-height:70vh}
+  table{width:100%;border-collapse:collapse}
+  th,td{text-align:left;padding:8px;border-bottom:1px solid #eef0f3;white-space:nowrap}
+  th{color:#5b6573;font-weight:600;font-size:12px;position:sticky;top:0;background:#fff}
+  tbody tr{cursor:pointer}
+  tbody tr:hover,tbody tr:focus,tbody tr.on{background:#eaf2fc}
+  .tag{padding:2px 8px;border-radius:10px;background:#eef0f3;font-size:12px}
+  .resolved{background:#dcf5e3}.needs_human,.write_pending{background:#fdecc8}.human{background:#e5dcfa}.opted_out,.closed{background:#f9dddd}
+  .msg{padding:6px 10px;border-radius:8px;background:#eef0f3;margin:4px 0;max-width:90%;white-space:pre-wrap;overflow-wrap:anywhere}
+  .msg.customer{background:#d9fdd3;margin-left:auto}.msg.ops{background:#e5dcfa}
+  #chat{max-height:34vh;overflow:auto;display:flex;flex-direction:column}
+  #timeline{list-style:none;padding:0;max-height:20vh;overflow:auto;color:#465063}
+  #reply{flex:1;min-width:0}
+  #error{color:#b42318}
+</style>
+<h1>NDR rescue: ops console</h1>
+<div class="row" id="metrics"></div>
+<div class="row filters">
+  <select id="status" aria-label="Status"></select>
+  <select id="reason" aria-label="Reason"></select>
+  <select id="brand" aria-label="Brand"></select>
+  <select id="lang" aria-label="Language"></select>
+  <input id="q" type="search" placeholder="Search AWB or name" aria-label="Search">
+  <span id="demo" class="row" hidden>
+    <select id="dreason" aria-label="Test reason"><option>CUSTOMER_NOT_REACHABLE</option><option>ADDRESS_ISSUE</option><option>FUTURE_DELIVERY_REQUESTED</option><option>CUSTOMER_REFUSED</option><option>COD_NOT_READY</option></select>
+    <select id="dlang" aria-label="Test language"><option value="en">English</option><option value="hi">Hindi</option><option value="ta">Tamil</option></select>
+    <button id="create">New test chat</button>
+  </span>
+  <span id="error" role="status"></span>
+</div>
+<div class="grid">
+  <div class="card scroll">
+    <table><thead><tr><th>Shipment</th><th>Customer</th><th>Brand</th><th>Reason</th><th>Status</th><th>Outcome</th></tr></thead><tbody id="rows"></tbody></table>
+    <p id="count"></p>
+  </div>
+  <div class="card" id="panel" hidden>
+    <div class="row"><strong id="title"></strong><span id="state" class="tag"></span><a id="link" target="_blank" rel="noopener">customer view</a></div>
+    <p id="info"></p>
+    <h2>Conversation</h2>
+    <div id="chat"></div>
+    <div class="row" style="margin-top:8px">
+      <button id="take" class="primary">Take over</button>
+      <button id="release">Hand back to agent</button>
+    </div>
+    <form id="send" class="row" style="margin-top:8px"><input id="reply" aria-label="Reply as ops" placeholder="Reply as ops" maxlength="1000" required><button class="primary">Send</button></form>
+    <h2>Shipment timeline</h2>
+    <ul id="timeline"></ul>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const FILTERS = {status: "All statuses", reason: "All reasons", brand: "All brands", lang: "All languages"};
+let selected = null;
+const el = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text ?? ""; if (cls) e.className = cls; return e; };
+const time = at => new Date(at * 1000).toLocaleString([], {day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit"});
+const duration = s => s == null ? "-" : s < 60 ? s + "s" : s < 3600 ? Math.round(s / 60) + "m" : (s / 3600).toFixed(1) + "h";
+
+async function api(path, body) {
+  const options = body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json", "X-Ops": "1"}, body: JSON.stringify(body)};
+  const r = await fetch("/api/ops/" + path, options);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || r.statusText);
+  return data;
+}
+const guard = fn => async (...a) => { try { await fn(...a); $("error").textContent = ""; } catch (e) { $("error").textContent = e.message; } };
+
+const refresh = guard(async () => {
+  const query = new URLSearchParams({q: $("q").value});
+  for (const f in FILTERS) query.set(f, $(f).value);
+  const data = await api("overview?" + query);
+  const m = data.metrics;
+  $("metrics").replaceChildren(...[["Contacted", m.contacted], ["Resolved", m.resolved], ["Rescued", m.rescued],
+    ["Rescued %", m.rescued_pct + "%"], ["Median time to resolve", duration(m.median_resolve_seconds)],
+    ["RTO confirmed", m.rto], ["Needs a person", m.needs_human], ["Opted out", m.opted_out], ["LLM calls (all)", m.llm_calls]]
+    .map(([label, value]) => { const c = el("div", "", "card"); c.append(el("b", value), el("span", label)); return c; }));
+  for (const f in FILTERS) {
+    const options = data.options[f === "lang" ? "language" : f], select = $(f);
+    if (document.activeElement === select) continue;
+    const current = select.value;
+    select.replaceChildren(new Option(FILTERS[f], ""), ...options.map(o => new Option(o, o)));
+    select.value = current;
+  }
+  $("rows").replaceChildren(...data.conversations.map(c => {
+    const tr = el("tr", "", c.id === selected ? "on" : "");
+    tr.tabIndex = 0;
+    tr.append(el("td", c.awb), el("td", c.name), el("td", c.brand), el("td", c.reason));
+    const status = el("td"); status.append(el("span", c.status, "tag " + c.status));
+    tr.append(status, el("td", c.outcome || "-"));
+    tr.onclick = () => open(c.id);
+    tr.onkeydown = e => { if (e.key === "Enter") open(c.id); };
+    return tr;
+  }));
+  $("count").textContent = data.total ? `${data.conversations.length} of ${data.total} conversations` : "No conversations match.";
+  $("demo").hidden = !data.can_create;
+  if (selected) await show();
+});
+
+async function show() {
+  const c = await api("conversations/" + selected);
+  $("panel").hidden = false;
+  $("title").textContent = c.awb;
+  $("state").textContent = c.status;
+  $("state").className = "tag " + c.status;
+  $("link").href = "/chat/" + c.id;
+  $("info").textContent = `${c.name}, ${c.phone} · ${c.brand} · ₹${c.cod_amount} COD · ${c.address} · ${c.remark || ""}`;
+  const chat = $("chat"), atEnd = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
+  chat.replaceChildren(...c.messages.map(m => { const d = el("div", m.text, "msg " + m.sender); d.title = m.sender + ", " + time(m.at); return d; }));
+  if (atEnd) chat.scrollTop = chat.scrollHeight;
+  $("timeline").replaceChildren(...c.timeline.map(e => el("li", `${time(e.at)}  ${e.kind.replaceAll("_", " ")} ${e.detail}`)));
+  const human = c.status === "human";
+  $("take").hidden = human || c.status === "opted_out";
+  $("release").hidden = !human;
+  $("send").style.display = human ? "" : "none";
+}
+
+const open = guard(async id => { selected = id; $("chat").replaceChildren(); await show(); await refresh(); });
+const act = guard(async path => { await api(`conversations/${selected}/${path}`, {}); await refresh(); });
+$("take").onclick = () => act("takeover");
+$("release").onclick = () => act("release");
+$("send").onsubmit = guard(async e => {
+  e.preventDefault();
+  await api(`conversations/${selected}/messages`, {text: $("reply").value});
+  $("reply").value = "";
+  await show();
+});
+$("create").onclick = guard(async () => {
+  $("create").disabled = true;
+  try {
+    const d = await api("demo", {reason_code: $("dreason").value, language: $("dlang").value});
+    await open(d.conversation_id);
+  } finally { $("create").disabled = false; }
+});
+for (const f in FILTERS) $(f).onchange = refresh;
+$("q").oninput = refresh;
+refresh();
+setInterval(refresh, 5000);
+</script>
