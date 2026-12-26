@@ -3,6 +3,7 @@ import asyncio
 import random
 import time
 from collections import deque
+from email.utils import parsedate_to_datetime
 
 import httpx
 
@@ -18,17 +19,41 @@ class TMSUnavailable(Exception):
     """Retries exhausted. For a write, the outcome is unknown."""
 
 
+MAX_THROTTLE = 180.0  # longest one request will sit out 429s before giving up
+
+
+def retry_after(response, default=5.0):
+    """Seconds to wait. The header may be a number of seconds or an HTTP date."""
+    value = response.headers.get("Retry-After", "")
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (TypeError, ValueError):
+        return default
+
+
 class RateLimiter:
     """Sliding window. Stays under the TMS limit of 30 requests per minute per key."""
     def __init__(self, limit=29, window=60.0, clock=time.monotonic, sleep=asyncio.sleep):
         self.limit, self.window, self.clock, self.sleep = limit, window, clock, sleep
         self.sent = deque()
         self.lock = asyncio.Lock()
+        self.blocked_until = float("-inf")
+
+    def pause(self, seconds):
+        """The TMS said 429: hold every queued request, not only the one that was told."""
+        self.blocked_until = max(self.blocked_until, self.clock() + seconds)
 
     async def acquire(self):
         async with self.lock:
             while True:
                 now = self.clock()
+                if now < self.blocked_until:
+                    await self.sleep(self.blocked_until - now)
+                    continue
                 while self.sent and now - self.sent[0] >= self.window:
                     self.sent.popleft()
                 if len(self.sent) < self.limit:
@@ -52,12 +77,16 @@ class TMSClient:
     async def aclose(self):
         await self.http.aclose()
 
-    async def request(self, method, path, *, json=None, params=None, key=None):
+    async def request(self, method, path, *, json=None, params=None, key=None, verify=None, attempts=None):
+        """verify: for writes, run after a 5xx or timeout and before sending again.
+        If it returns something, the write already landed and nothing more is sent.
+        A 429 means the request was not processed, so it does not use up an attempt.
+        """
         headers = {"Idempotency-Key": key} if key else {}
-        last = "no attempt made"
-        for attempt in range(self.attempts):
+        attempts = attempts or self.attempts
+        last, failures, throttled = "no attempt made", 0, 0.0
+        while failures < attempts:
             await self.limiter.acquire()
-            wait = min(8.0, 0.5 * 2 ** attempt) + random.uniform(0, 0.25)
             try:
                 r = await self.http.request(method, path, json=json, params=params, headers=headers)
             except httpx.TransportError as e:  # includes timeouts and dropped responses
@@ -69,7 +98,13 @@ class TMSClient:
                     except ValueError:
                         last = "unreadable response"
                 elif r.status_code == 429:
-                    last, wait = "429", float(r.headers.get("Retry-After", wait))
+                    wait = max(1.0, retry_after(r))
+                    throttled += wait
+                    if throttled > MAX_THROTTLE:
+                        last = "429"
+                        break
+                    self.limiter.pause(wait)
+                    continue
                 elif r.status_code >= 500:
                     last = str(r.status_code)
                 else:
@@ -78,8 +113,11 @@ class TMSClient:
                     except (ValueError, KeyError, TypeError):
                         err = {}
                     raise TMSError(r.status_code, err.get("code", ""), err.get("message", ""))
-            if attempt + 1 < self.attempts:
-                await self.sleep(wait)
+            failures += 1
+            if failures < attempts:
+                await self.sleep(min(8.0, 0.5 * 2 ** (failures - 1)) + random.uniform(0, 0.25))
+                if verify and (found := await verify()):
+                    return found
         raise TMSUnavailable(f"{method} {path}: {last}")
 
     async def ndr_by_awb(self, awb):
@@ -94,8 +132,8 @@ class TMSClient:
                 yield item
             page = body.get("next_page")
 
-    async def shipment(self, awb):
-        return await self.request("GET", f"/v1/shipments/{awb}")
+    async def shipment(self, awb, attempts=None):
+        return await self.request("GET", f"/v1/shipments/{awb}", attempts=attempts)
 
     async def pincode(self, pincode):
         return await self.request("GET", f"/v1/pincodes/{pincode}")

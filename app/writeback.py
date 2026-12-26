@@ -4,7 +4,8 @@ Order of play for every write:
   1. Derive a key from the decision itself, so a retry always reuses it.
   2. Record the intent in the outbox before sending anything.
   3. Read the shipment: if it already shows the result, do not send.
-  4. Send with the key (the client retries with the same key).
+  4. Send with the key. After a 5xx or timeout, read the shipment before sending again
+     (same key), and stop if the write already landed.
   5. If still unsure, read the shipment again; otherwise leave it pending for the worker.
 """
 import asyncio
@@ -38,8 +39,9 @@ def applied(action, params, shipment):
 
 
 def idempotency_key(tenant, awb, ndr_id, action, params, revision):
+    """{awb}:{action}:{hash}: the same decision always gives the same key."""
     raw = json.dumps([tenant, awb, ndr_id, action, params, revision], sort_keys=True)
-    return "ndr-" + hashlib.sha256(raw.encode()).hexdigest()[:40]
+    return f"{awb}:{action}:{hashlib.sha256(raw.encode()).hexdigest()[:32]}"
 
 
 async def execute(store, tms, conv, action, params):
@@ -68,7 +70,7 @@ async def send(store, tms, tenant, awb, key, action, params):
 
     async def check():
         try:
-            shipment = await tms.shipment(awb)
+            shipment = await tms.shipment(awb, attempts=2)  # short: these eat the rate limit
         except (TMSUnavailable, TMSError):
             return None
         return shipment if applied(action, params, shipment) else None
@@ -77,7 +79,15 @@ async def send(store, tms, tenant, awb, key, action, params):
         return done(shipment, "already applied")
     try:
         body = params if action != "opt_out" else {}
-        return done(await tms.request("POST", f"/v1/shipments/{awb}/{PATHS[action]}", json=body, key=key), "written")
+        landed = []
+
+        async def verify():
+            if shipment := await check():
+                landed.append(shipment)
+            return shipment
+
+        result = await tms.request("POST", f"/v1/shipments/{awb}/{PATHS[action]}", json=body, key=key, verify=verify)
+        return done(result, "confirmed by read" if landed else "written")
     except TMSError as e:
         store.finish_write(key, "rejected")
         store.add_event(tenant, awb, f"tms_{action}_rejected", e.code)

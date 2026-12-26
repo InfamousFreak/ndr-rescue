@@ -43,8 +43,8 @@ async def start_conversation(api_key, awb, *, once=False):
         if not opted_out:
             try:
                 opted_out = (await tms.shipment(awb)).get("opted_out", False)
-            except (TMSError, TMSUnavailable):
-                pass
+            except TMSError:
+                pass  # TMSUnavailable is left to fail: never message someone we could not check
         cid = store.create_conversation(awb, tenant, api_key, ndr)
         if opted_out:
             store.set_status(cid, "opted_out")
