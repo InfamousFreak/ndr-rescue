@@ -70,3 +70,40 @@ def test_polling_starts_each_ndr_once(web):
     now = 1798279500  # minutes after attempted_at
     assert asyncio.run(intake.scan(page_pause=0, now=now)) == 1
     assert asyncio.run(intake.scan(page_pause=0, now=now)) == 0
+
+
+OPS_POST = {"auth": OPS, "headers": {"X-Ops": "1"}}
+
+
+def settings(web, **change):
+    body = {"tone": "formal", "actions": ["reattempt", "address", "prepaid", "rto"], "languages": ["en"]} | change
+    return web.post("/api/ops/brands/Plum", json=body, **OPS_POST)
+
+
+def test_cost_per_rescue_and_upcoming_delivery(web):
+    cid = start(web)
+    for text in ("today evening", "yes"):
+        web.post(f"/api/chat/{cid}", json={"text": text})
+    data = web.get("/api/ops/overview", auth=OPS).json()
+    cost = data["metrics"]["cost"]
+    assert cost["templates"] == 1 and cost["per_rescue_inr"] == 0.136
+    assert data["upcoming"][0]["result"]["slot"] in ("morning", "afternoon", "evening")
+
+
+def test_brand_rule_hands_a_blocked_action_to_ops(web):
+    assert settings(web, actions=["reattempt"]).status_code == 200
+    cid = start(web)
+    web.post(f"/api/chat/{cid}", json={"text": "I never ordered this"})
+    assert runtime.store.conversation(cid)["status"] == "needs_human"
+    assert web.get("/api/ops/overview?status=attention", auth=OPS).json()["total"] == 1
+
+
+def test_brand_tone_and_language(web):
+    settings(web, tone="friendly", languages=["hi"])
+    text = runtime.store.messages(start(web))[0]["text"]
+    assert text.startswith("हेलो")
+
+
+def test_brand_settings_are_validated(web):
+    assert settings(web, languages=[]).status_code == 422
+    assert settings(web, actions=["refund"]).status_code == 422

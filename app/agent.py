@@ -2,7 +2,7 @@
 import hashlib
 from datetime import datetime, timedelta, timezone
 
-from . import llm, nlu, pii, writeback
+from . import brands, llm, nlu, pii, writeback
 from .texts import SLOTS, T
 from .tms import TMSError, TMSUnavailable
 
@@ -27,14 +27,19 @@ def say(conv, key, **kw):
     return T[lang][key].format(**kw)
 
 
-def opening(conv):
+def opening(store, conv):
     ndr = conv["ndr"]
     lang = ndr["customer"].get("preferred_language")
     if lang not in T:
         lang = "ta" if ndr["address"].get("city") in ("Chennai", "Coimbatore") else "en"
+    brand = ndr.get("brand", "")
+    lang = brands.language(store, brand, lang)
     conv["state"]["lang"] = lang
     reason = ndr["reason_code"] if ndr["reason_code"] in T[lang] else "CUSTOMER_NOT_REACHABLE"
-    return " ".join([say(conv, "hello", name=ndr["customer"]["name"].split()[0]),
+    if reason == "COD_NOT_READY" and not brands.allows(store, brand, "prepaid"):
+        reason = "COD_CASH_ONLY"  # do not offer what the brand has switched off
+    hello = "hello_friendly" if brands.get(store, brand)["tone"] == "friendly" else "hello"
+    return " ".join([say(conv, hello, name=ndr["customer"]["name"].split()[0]),
                      say(conv, reason), say(conv, "stop_hint")])
 
 
@@ -45,9 +50,13 @@ async def reply(store, tms, conv, text):
     if conv["status"] == "human" and not nlu.is_opt_out(text):
         return []  # a person is handling this chat; STOP still works
     state = conv["state"]
-    state["lang"] = nlu.language(text, state.get("lang", "en"))
+    state["lang"] = brands.language(store, conv["ndr"].get("brand", ""),
+                                    nlu.language(text, state.get("lang", "en")))
     try:
         out = await handle(store, tms, conv, text)
+        blocked = state.get("pending", {}).get("action")
+        if blocked and not brands.allows(store, conv["ndr"].get("brand", ""), blocked):
+            out = hand_over(store, conv, blocked)
     finally:
         store.save_state(conv["id"], state)
     return [out]
@@ -56,6 +65,14 @@ async def reply(store, tms, conv, text):
 def set_status(store, conv, status):
     conv["status"] = status
     store.set_status(conv["id"], status)
+
+
+def hand_over(store, conv, action):
+    """The brand does not let the agent do this, so a person decides."""
+    conv["state"].pop("pending", None)
+    set_status(store, conv, "needs_human")
+    store.add_event(conv["tenant"], conv["awb"], "blocked_by_brand_rule", action)
+    return say(conv, "handoff")
 
 
 async def opt_out(store, tms, conv):
@@ -234,12 +251,15 @@ async def address_step(tms, conv, new):
 async def commit(store, tms, conv, pending):
     state = conv["state"]
     action, params = pending["action"], pending["params"]
+    if not brands.allows(store, conv["ndr"].get("brand", ""), action):  # rules may have changed
+        return hand_over(store, conv, action)
     result = await writeback.execute(store, tms, conv, action, params)
     state.pop("pending", None)
     if result["status"] == "rejected":
         set_status(store, conv, "needs_human")
         return say(conv, "failed")
     state["outcome"] = action
+    state["result"] = params
     state.pop("draft", None)
     state.pop("address", None)
     if result["status"] == "pending":

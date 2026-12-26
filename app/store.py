@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS writes(
   key TEXT PRIMARY KEY, tenant TEXT, awb TEXT, conversation_id TEXT, action TEXT, params TEXT,
   status TEXT, response TEXT, at REAL);
 CREATE TABLE IF NOT EXISTS optouts(tenant TEXT, phone_hash TEXT, PRIMARY KEY(tenant, phone_hash));
+CREATE TABLE IF NOT EXISTS brands(name TEXT PRIMARY KEY, settings TEXT);
 CREATE TABLE IF NOT EXISTS resolved(conversation_id TEXT PRIMARY KEY, at REAL);
 """
 
@@ -59,9 +60,19 @@ class Store:
     def resolved_times(self):
         return {r["conversation_id"]: r["at"] for r in self._all("SELECT * FROM resolved")}
 
-    def llm_usage(self):
-        calls = [r["detail"].split() for r in self._all("SELECT detail FROM events WHERE kind='llm_call'")]
-        return {"llm_calls": len(calls), "llm_tokens": sum(int(c[1]) + int(c[2]) for c in calls)}
+    def llm_calls(self):
+        """{(tenant, awb): [(provider, tokens_in, tokens_out)]}"""
+        out = {}
+        for r in self._all("SELECT tenant, awb, detail FROM events WHERE kind='llm_call'"):
+            provider, tokens_in, tokens_out = r["detail"].split()
+            out.setdefault((r["tenant"], r["awb"]), []).append((provider, int(tokens_in), int(tokens_out)))
+        return out
+
+    def brand_settings(self):
+        return {r["name"]: json.loads(r["settings"]) for r in self._all("SELECT * FROM brands")}
+
+    def save_brand(self, name, settings):
+        self.db.execute("INSERT OR REPLACE INTO brands VALUES(?,?)", (name, json.dumps(settings)))
 
     def set_status(self, cid, status):
         self.db.execute("UPDATE conversations SET status=? WHERE id=?", (status, cid))

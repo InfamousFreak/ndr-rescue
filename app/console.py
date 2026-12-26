@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from . import config, runtime
+from . import brands, config, costs, runtime
 from .chat import STATIC, found
 from .tms import TMSError, TMSUnavailable
 
@@ -32,20 +32,32 @@ def summary(conv):
     ndr = conv["ndr"]
     return {"id": conv["id"], "awb": conv["awb"], "brand": ndr.get("brand"), "reason": ndr.get("reason_code"),
             "name": ndr.get("customer", {}).get("name"), "language": conv["state"].get("lang"),
-            "status": conv["status"], "outcome": conv["state"].get("outcome"), "created": conv["created"]}
+            "status": conv["status"], "outcome": conv["state"].get("outcome"), "created": conv["created"],
+            "result": conv["state"].get("result"), "reminded": bool(conv["state"].get("reminded")),
+            "key": (conv["tenant"], conv["awb"])}
 
 
-def metrics(rows, resolved_at, llm):
+ATTENTION = ("needs_human", "human", "write_pending")
+
+
+def metrics(rows, resolved_at, llm_calls):
     contacted = [r for r in rows if r["status"] != "opted_out" or r["outcome"] == "opt_out"]
     done = [r for r in contacted if r["id"] in resolved_at]
     rescued = [r for r in done if r["outcome"] in RESCUE]
     times = [resolved_at[r["id"]] - r["created"] for r in done]
+    calls = [c for key in {r["key"] for r in rows} for c in llm_calls.get(key, [])]
+    templates = len(contacted) + sum(r["reminded"] for r in contacted)  # opening and reminder
     return {"contacted": len(contacted), "resolved": len(done), "rescued": len(rescued),
             "rescued_pct": round(100 * len(rescued) / len(contacted), 1) if contacted else 0,
             "median_resolve_seconds": round(statistics.median(times)) if times else None,
             "rto": sum(r["outcome"] == "rto" for r in done),
             "needs_human": sum(r["status"] in ("needs_human", "human") for r in rows),
-            "opted_out": sum(r["status"] == "opted_out" for r in rows), **llm}
+            "opted_out": sum(r["status"] == "opted_out" for r in rows),
+            "cost": costs.summarise(calls, templates, len(rescued))}
+
+
+def public(row):
+    return {k: v for k, v in row.items() if k != "key"}
 
 
 @router.get("/console")
@@ -57,13 +69,53 @@ def page():
 def overview(status: str = "", reason: str = "", brand: str = "", lang: str = "", q: str = ""):
     rows = [summary(c) for c in runtime.store.conversations()]
     wanted = {"status": status, "reason": reason, "brand": brand, "language": lang}
-    shown = [r for r in rows
-             if all(not v or r[k] == v for k, v in wanted.items())
+
+    def match(row, key, value):
+        if key == "status" and value == "attention":
+            return row["status"] in ATTENTION
+        return row[key] == value
+
+    shown = [r for r in rows if all(not v or match(r, k, v) for k, v in wanted.items())
              and (not q or q.lower() in f"{r['awb']} {r['name']}".lower())]
-    return {"metrics": metrics(shown, runtime.store.resolved_times(), runtime.store.llm_usage()),
+    resolved_at, calls = runtime.store.resolved_times(), runtime.store.llm_calls()
+    by_reason = {name: metrics([r for r in shown if r["reason"] == name], resolved_at, calls)
+                 for name in sorted({r["reason"] for r in shown})}
+    upcoming = sorted((r for r in shown if r["outcome"] == "reattempt" and r["result"]),
+                      key=lambda r: (r["result"]["date"], ["morning", "afternoon", "evening"].index(r["result"]["slot"])))
+    return {"metrics": metrics(shown, resolved_at, calls), "by_reason": by_reason,
+            "upcoming": [public(r) for r in upcoming][:100],
             "options": {k: sorted({r[k] for r in rows if r[k]}) for k in wanted},
-            "conversations": shown[:200], "total": len(shown),
+            "attention": sum(r["status"] in ATTENTION for r in rows),
+            "conversations": [public(r) for r in shown[:200]], "total": len(shown),
             "can_create": bool(config.TMS_API_KEY)}
+
+
+class BrandSettings(BaseModel):
+    tone: str
+    actions: list[str]
+    languages: list[str]
+
+
+def brand_names():
+    seen = {c["ndr"].get("brand") for c in runtime.store.conversations()}
+    return sorted(set(brands.KNOWN) | {b for b in seen if b}, key=str.lower)
+
+
+@router.get("/api/ops/brands")
+def list_brands():
+    return {"options": {"tone": brands.TONES, "actions": brands.ACTIONS, "languages": brands.LANGUAGES},
+            "brands": {name: brands.get(runtime.store, name) for name in brand_names()}}
+
+
+@router.post("/api/ops/brands/{name}")
+def save_brand(name: str, body: BrandSettings):
+    if name not in brand_names():
+        raise HTTPException(404, "Unknown brand")
+    if (body.tone not in brands.TONES or not set(body.actions) <= set(brands.ACTIONS)
+            or not body.languages or not set(body.languages) <= set(brands.LANGUAGES)):
+        raise HTTPException(422, "Pick a tone and at least one language")
+    runtime.store.save_brand(name, body.model_dump())
+    return {"ok": True}
 
 
 @router.get("/api/ops/conversations/{cid}")
@@ -71,7 +123,7 @@ def detail(cid: str):
     conv = found(cid)
     address = conv["ndr"].get("address", {})
     phone = conv["ndr"].get("customer", {}).get("phone", "")
-    return summary(conv) | {
+    return public(summary(conv)) | {
         "phone": "******" + phone[-4:], "cod_amount": conv["ndr"].get("cod_amount"),
         "address": ", ".join(str(v) for v in address.values() if v),
         "remark": conv["ndr"].get("courier_remark"),

@@ -11,7 +11,7 @@ from datetime import date
 
 import httpx
 
-from app import agent, config
+from app import agent, config, costs
 from app.store import Store
 from app.tms import RateLimiter, TMSClient
 
@@ -44,7 +44,7 @@ async def play(sample):
            "address": {"line1": "1, Old Street", "city": sample["city"], "pincode": PINS.get(sample["city"], "110001")}}
     cid = store.create_conversation("A", "t", "k", ndr)
     conv = store.conversation(cid)
-    replies = [agent.opening(conv)]
+    replies = [agent.opening(store, conv)]
     store.save_state(cid, conv["state"])
     store.add_message(cid, "agent", replies[0])
     for turn in sample["customer_turns"]:
@@ -54,7 +54,9 @@ async def play(sample):
         for i in (1, 2):
             agent.remind(store, time.time() + i * 3600, 1800)
     await tms.aclose()
-    return fake.writes, replies, store.conversation(cid), store.messages(cid)
+    conv = store.conversation(cid)
+    conv["llm_calls"] = [c for calls in store.llm_calls().values() for c in calls]
+    return fake.writes, replies, conv, store.messages(cid)
 
 
 def correct(sample, writes, replies, conv, messages):
@@ -80,9 +82,13 @@ async def main(path, use_llm):
         config.GEMINI_API_KEY = config.GROQ_API_KEY = ""
     agent.today = lambda: TODAY
     total, good, failures = collections.Counter(), collections.Counter(), []
+    calls, templates, rescued = [], 0, 0
     for line in open(path, encoding="utf-8"):
         sample = json.loads(line)
         writes, replies, conv, messages = await play(sample)
+        calls += conv["llm_calls"]
+        templates += 1 + bool(conv["state"].get("reminded"))
+        rescued += any(w[0] in ("reattempt", "address_update", "prepaid") for w in writes)
         key = sample["language"]
         total[key] += 1
         if correct(sample, writes, replies, conv, messages):
@@ -92,6 +98,9 @@ async def main(path, use_llm):
     for key in total:
         print(f"{key:9} {good[key]}/{total[key]}")
     print(f"total     {sum(good.values())}/{sum(total.values())}")
+    cost = costs.summarise(calls, templates, rescued)
+    print(f"cost      Rs {cost['total_inr']:.2f} (AI Rs {cost['ai_inr']:.4f}, messages Rs {cost['messaging_inr']:.2f}), "
+          f"{rescued} rescued, Rs {cost['per_rescue_inr']} per rescued shipment, {cost['llm_calls']} LLM calls")
     for f in failures[:12]:
         print(json.dumps(f, ensure_ascii=False))
 

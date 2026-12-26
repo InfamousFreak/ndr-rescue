@@ -51,7 +51,7 @@ async def start_conversation(api_key, awb, *, once=False):
             store.add_event(tenant, awb, "not_contacted", "opted out")
             return cid, []
         conv = store.conversation(cid)
-        text = agent.opening(conv)
+        text = agent.opening(store, conv)
         store.save_state(cid, conv["state"])
         store.add_message(cid, "agent", text)
         store.add_event(tenant, awb, "conversation_started", ndr["reason_code"])

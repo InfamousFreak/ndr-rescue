@@ -29,7 +29,7 @@ async def _gemini(http, prompt):
     body = r.json()
     used = body.get("usageMetadata", {})
     return (body["candidates"][0]["content"]["parts"][0]["text"],
-            used.get("promptTokenCount", 0), used.get("candidatesTokenCount", 0))
+            used.get("promptTokenCount", 0), used.get("candidatesTokenCount", 0) + used.get("thoughtsTokenCount", 0))
 
 
 async def _groq(http, prompt):
