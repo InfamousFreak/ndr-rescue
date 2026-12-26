@@ -12,7 +12,14 @@ def load_env(path=Path(__file__).resolve().parent.parent / ".env"):
 
 load_env()
 TMS_BASE_URL = os.getenv("TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net")
-EVAL_HOOKS = os.getenv("EVAL_HOOKS", "0") == "1"
+
+
+def eval_hooks_enabled():
+    """The brief only says "an env flag", so accept both common names."""
+    return any(os.getenv(n, "").strip().lower() in ("1", "true", "yes") for n in ("ENABLE_EVAL_HOOKS", "EVAL_HOOKS"))
+
+
+EVAL_HOOKS = eval_hooks_enabled()
 DB_PATH = os.getenv("DB_PATH", "ndr.db")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
