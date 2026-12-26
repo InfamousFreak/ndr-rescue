@@ -13,6 +13,16 @@ def today():
     return datetime.now(IST).date()
 
 
+def open_days():
+    """Days we can still book: today to 3 days ahead (IST), never a Sunday."""
+    days = (today() + timedelta(days=i) for i in range(4))
+    return [d for d in days if d.weekday() != 6]
+
+
+def bad_date(conv):
+    return say(conv, "bad_date", days=", ".join(d.strftime("%d/%m") for d in open_days()))
+
+
 def phone_hash(ndr):
     return hashlib.sha256(ndr.get("customer", {}).get("phone", "").encode()).hexdigest()
 
@@ -119,13 +129,14 @@ async def understand(store, conv, text):
         return {"intent": "address", "address": {"line1": text.strip(" .।")}}
     pending = conv["state"].get("pending", {}).get("action", "nothing")
     found = await llm.classify(pii.mask(text, conv["ndr"]),
+                               f"today is {today():%A %d %B %Y} in India, "
                                f"reason={conv['ndr']['reason_code']}, awaiting confirmation of {pending}")
     if not found:
         return {"intent": "unclear"}
     store.add_event(conv["tenant"], conv["awb"], "llm_call",
                     f"{found['provider']} {found['tokens_in']} {found['tokens_out']}")
     if found.get("day_offset") is None and isinstance(found.get("weekday"), int):
-        found["day_offset"] = (found["weekday"] - today().weekday()) % 7 or 7
+        found["day_offset"] = (found["weekday"] - today().weekday()) % 7 or (0 if found["weekday"] == 6 else 7)
     if found.get("slot") not in ("morning", "afternoon", "evening"):
         found["slot"] = None
     if not isinstance(found.get("day_offset"), int):
@@ -198,20 +209,24 @@ def reschedule_step(conv, offset, when):
     state = conv["state"]
     draft = state.setdefault("draft", {})
     if offset is not None:
-        draft["date"] = nlu.date_for(offset, today()).isoformat()
+        date = nlu.date_for(offset, today())
+        draft["from_sunday"] = date.weekday() == 6
+        if draft["from_sunday"]:
+            date += timedelta(days=1)
+        draft["date"] = date.isoformat()
     if when:
         draft["slot"] = when
     if "date" not in draft:
         return say(conv, "ask_when")
     date = datetime.fromisoformat(draft["date"]).date()
-    if not 0 <= (date - today()).days <= 3:
+    if date not in open_days():
         del draft["date"]
-        return say(conv, "bad_date")
+        return bad_date(conv)
     if "slot" not in draft:
+        if draft.get("from_sunday"):
+            return say(conv, "sunday_slot", date=date.strftime("%d/%m"))
         return say(conv, "ask_slot")
-    template = "confirm_reattempt"
-    if date.weekday() == 6:
-        date, template = date + timedelta(days=1), "sunday"
+    template = "sunday" if draft.get("from_sunday") else "confirm_reattempt"
     params = {"date": date.isoformat(), "slot": draft["slot"]}
     state["pending"] = {"action": "reattempt", "params": params}
     return say(conv, template, date=date.strftime("%d/%m"), slot=draft["slot"])
@@ -232,8 +247,11 @@ async def address_step(tms, conv, new):
     if serviceable:
         try:
             serviceable = (await tms.pincode(pincode)).get("serviceable", False)
-        except (TMSUnavailable, TMSError):
-            pass  # the write itself rejects unserviceable pincodes
+        except TMSError:
+            serviceable = False
+        except TMSUnavailable:
+            address.pop("pincode", None)  # unchecked, so nothing is offered or written
+            return say(conv, "pin_check_later", pincode=pincode)
     if not serviceable:
         address.pop("pincode", None)
         return say(conv, "bad_pincode", pincode=pincode)
@@ -253,6 +271,10 @@ async def commit(store, tms, conv, pending):
     action, params = pending["action"], pending["params"]
     if not brands.allows(store, conv["ndr"].get("brand", ""), action):  # rules may have changed
         return hand_over(store, conv, action)
+    if action == "reattempt" and datetime.fromisoformat(params["date"]).date() not in open_days():
+        state.pop("pending", None)  # the yes came after that day had passed
+        state.pop("draft", None)
+        return bad_date(conv)
     result = await writeback.execute(store, tms, conv, action, params)
     state.pop("pending", None)
     if result["status"] == "rejected":

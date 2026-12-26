@@ -77,16 +77,23 @@ async def retry_pending(interval=30):
         await asyncio.sleep(interval)
         for w in store.pending_writes():
             try:
-                result = await writeback.send(store, client(w["api_key"]), w["tenant"], w["awb"], w["key"],
-                                              w["action"], json.loads(w["params"]))
-                conv = store.conversation(w["conversation_id"])
-                if conv["status"] == "write_pending" and result["status"] != "pending":
-                    done = result["status"] == "done"
-                    store.set_status(conv["id"], "resolved" if done else "needs_human")
-                    if done:
-                        store.mark_resolved(conv["id"])
+                await retry_write(w)
             except Exception as e:  # keep the worker alive
                 print("retry_pending failed:", type(e).__name__)
+
+
+async def retry_write(w):
+    async with lock(w["conversation_id"]):  # so a takeover cannot slip in halfway
+        conv = store.conversation(w["conversation_id"])
+        if conv["status"] == "human" and w["action"] != "opt_out":
+            return  # a person has the chat; this waits until it is handed back
+        result = await writeback.send(store, client(w["api_key"]), w["tenant"], w["awb"], w["key"],
+                                      w["action"], json.loads(w["params"]))
+        if conv["status"] == "write_pending" and result["status"] != "pending":
+            done = result["status"] == "done"
+            store.set_status(conv["id"], "resolved" if done else "needs_human")
+            if done:
+                store.mark_resolved(conv["id"])
 
 
 async def reminders(interval=30):

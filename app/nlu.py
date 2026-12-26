@@ -81,7 +81,11 @@ def day_offset(t, today):
         return int(next(g for g in m.groups() if g))
     for i, names in enumerate(WEEKDAYS):
         if has(t, names):
-            return (i - today.weekday()) % 7 or 7
+            ahead = (i - today.weekday()) % 7
+            if ahead:
+                return ahead
+            # named today: "this Sunday" said on a Sunday means today, "next Sunday" means in a week
+            return 7 if has(t, r"\bnext\b|\bagle\b|अगले|அடுத்த") else 0
     return None
 
 
