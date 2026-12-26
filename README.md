@@ -6,7 +6,32 @@ The customer chat is a **web page that looks like a messaging app**. It is not c
 
 **Live:** https://ndr-rescue-zv1f.onrender.com/console (password shared with the submission). The free server sleeps when idle, so the first load can take a minute.
 
-Discovery notes: [docs/discovery.md](docs/discovery.md). Security checks: [docs/security_checks.md](docs/security_checks.md)
+Design: [ARCHITECTURE.md](ARCHITECTURE.md). Discovery notes: [docs/discovery.md](docs/discovery.md). Security checks: [docs/security_checks.md](docs/security_checks.md)
+
+## Test logins
+
+| Where | Login |
+|---|---|
+| Ops console (`/console`) | Username: anything. Password: shared with the submission, not stored in this public repo |
+| Customer chat (`/chat/{id}`) | No login. The private link from the console is the access |
+| Test hooks (`/api/eval/...`) | Your own TMS sandbox key |
+
+## Feature status
+
+| Requirement | Status |
+|---|---|
+| Discovery document | Done |
+| TMS client: retries, rate limit, pagination, safe writes | Done |
+| Conversation agent for every failure reason, 4 languages, one reminder | Done |
+| Write-back and shipment timeline | Done |
+| Ops console: list, filters, chat view, takeover, metrics | Done |
+| Safety: masking, no promises, STOP | Done, masking has limits (below) |
+| Evaluation and cost per rescued shipment | Done |
+| Per-brand tone, actions and languages | Done |
+| Pincode check, Hindi and Tamil script replies | Done, wording not reviewed by a native speaker |
+| Contact within 30 minutes | Partial: webhook and 10 minute polling, 20 chats per scan |
+| Webhook intake | Built, not confirmed with a real TMS event |
+| Real WhatsApp, voice call | Not built |
 
 ## Try it (2 minutes)
 
@@ -124,3 +149,19 @@ On the 300 sample conversations the rules alone match 300 of 300 outcomes, at ab
 - TMS keys are stored unencrypted in the database.
 - Masking cannot catch every name or address.
 - Hindi and Tamil messages have not been reviewed by a native speaker.
+
+## AI usage log
+
+**Building it.** The project was built with Claude Code (Anthropic's coding agent).
+
+| Stage | What the AI did | What I did |
+|---|---|---|
+| Understanding the brief | Explained the client pack and proposed stages | Questioned the plan and set priorities |
+| TMS client and write-backs | Wrote the code files and fault tests | Insisted on checking and laid out the major security vulnerabilities that could fail us the test, to avoid double bookings |
+| Agent, console, cost, brand settings | Wrote the code and ran the tests | Tried the chat by hand, reported a message wrongly saved as an address and stiff replies, asked for a friendlier console, pitched vulnerabilties to test against here too, and rigorously tested all kinds of customer chat cases by hand |
+| Security checks | Audited the code, fixed gaps, wrote tests | Chose the eleven attacks to check, mentioned in the security checks md file in docs folder |
+| Documents | Drafted README, architecture, discovery and security notes | Reviewed them, and edited them as some points were missing |
+| Release | initiated timestamps when to commit and when to push and the cron job part to keep the server health check | Made the commits, pushed and deployed on Render, connectec cron job |
+
+**Inside the product.** Gemini (`gemini-3.1-flash-lite`), with Groq (`openai/gpt-oss-20b`) as backup, only labels the intent of messages the rules cannot read. It never writes replies.
+
