@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from app import agent, llm, pii
+from app import agent, llm, nlu, pii
 from app.store import Store
 from tests.fake_tms import FakeTMS, make_client
 
@@ -79,3 +79,20 @@ def test_masking():
     ndr = {"customer": {"name": "Asha Rao"}, "address": {"line1": "1, Old Street", "city": "Mumbai"}}
     out = pii.mask("Asha here, 98765 43210, 1, Old Street Mumbai 400013", ndr)
     assert not any(x in out for x in ("Asha", "43210", "Old Street", "Mumbai", "400013"))
+
+
+def test_chatty_reschedule_is_not_read_as_an_address():
+    fake, store, cid, tms = start()
+    out = chat(store, tms, cid, "Sorry I was not at my house. Is it alright if you come today at 6pm", "yes")
+    assert "pincode" not in out[0][0].lower()
+    assert fake.writes == [("reattempt", {"date": "2026-12-26", "slot": "evening"})]
+
+
+@pytest.mark.parametrize("text,line1", [
+    ("Flat 302, Shanti Apartments", "Flat 302, Shanti Apartments"),
+    ("My address is House no. 14, 2nd Cross", "House no. 14, 2nd Cross"),
+    ("12, MG Road", "12, MG Road"),
+    ("I will be at my house after 6 pm", None),
+    ("not at the shop till 5, sorry", None)])
+def test_house_number_detection(text, line1):
+    assert nlu.parse_address(text).get("line1") == line1

@@ -86,6 +86,11 @@ def day_offset(t, today):
 
 
 def slot(t):
+    if m := re.search(r"\b(1[0-2]|[1-9])(?::\d\d)?\s*([ap])\.?m\b", t, re.I):  # "6pm" -> evening
+        hour = int(m.group(1)) % 12
+        if m.group(2).lower() == "a":
+            return "morning"
+        return "afternoon" if hour < 4 else "evening"
     for name, pattern in (("morning", r"morning|subah|सुबह|காலை"),
                           ("afternoon", r"afternoon|\bnoon\b|lunch|dopahar|दोपहर|மதியம்|பிற்பகல்"),
                           ("evening", r"evening|night|\braat\b|shaam|\bsham\b|शाम|மாலை")):
@@ -103,7 +108,12 @@ LANDMARK = [r"(?:\blandmark\b|\bnear\b|\bopposite\b|\bopp\.?|\bbehind\b)\s*[:\-]
             r"([^,.।]+?)\s+(?:ke paas|ke pass|ke samne|ke peeche)\b",
             r"([^,.।]+?)\s+(?:के पास|के सामने|के पीछे)",
             r"([^,.।]+?)\s+(?:அருகில்|அருகே|எதிரில்|பின்புறம்)"]
-HOUSE = re.compile(r"\b(flat|house|plot|door|h\.? ?no\.?|apartment|room|shop|villa|block)\b|\b[A-Z]-?\d+\b|\b\d+[A-Za-z]?\s*[,/]", re.I)
+HOUSE = re.compile(
+    r"\b(?:flat|house|plot|door|h\.? ?no\.?|apartment|room|shop|villa|block)\s*(?:no\.?|number)?\s*[#:\-]?\s*"
+    r"(?:[A-Z]-?)?\d+(?!\d|\s*(?:am|pm|a\.m|p\.m|baje|o'?clock|:))"  # "flat 302", not "house at 6pm"
+    r"|\b[A-Z]-\d+\b"                         # B-17
+    r"|(?:^|(?<=[.।:]))\s*\d+[A-Za-z]?\s*[,/]",  # "12, MG Road" at the start of a sentence
+    re.I)
 PIN_LABEL = r"(\bpin ?code\b|\bpin\b|पिन ?कोड|पिन|பின்கோடு|பின் கோடு)\s*[:\-]?"
 
 
