@@ -44,6 +44,25 @@ class Store:
             row["ndr"], row["state"] = json.loads(row["ndr"]), json.loads(row["state"])
         return row
 
+    def conversations(self):
+        rows = self._all("SELECT * FROM conversations ORDER BY created DESC")
+        for row in rows:
+            row["ndr"], row["state"] = json.loads(row["ndr"]), json.loads(row["state"])
+        return rows
+
+    def conversation_for_ndr(self, tenant, awb, ndr_id):
+        for row in self._all("SELECT id, ndr FROM conversations WHERE tenant=? AND awb=?", tenant, awb):
+            if json.loads(row["ndr"]).get("ndr_id") == ndr_id:
+                return row["id"]
+        return None
+
+    def resolved_times(self):
+        return {r["conversation_id"]: r["at"] for r in self._all("SELECT * FROM resolved")}
+
+    def llm_usage(self):
+        calls = [r["detail"].split() for r in self._all("SELECT detail FROM events WHERE kind='llm_call'")]
+        return {"llm_calls": len(calls), "llm_tokens": sum(int(c[1]) + int(c[2]) for c in calls)}
+
     def set_status(self, cid, status):
         self.db.execute("UPDATE conversations SET status=? WHERE id=?", (status, cid))
 

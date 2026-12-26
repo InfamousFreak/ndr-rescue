@@ -40,8 +40,10 @@ def opening(conv):
 
 async def reply(store, tms, conv, text):
     """Handle one customer message. Returns the agent's replies."""
-    if conv["status"] in ("opted_out", "human") or store.is_opted_out(conv["tenant"], phone_hash(conv["ndr"])):
+    if conv["status"] == "opted_out" or store.is_opted_out(conv["tenant"], phone_hash(conv["ndr"])):
         return []
+    if conv["status"] == "human" and not nlu.is_opt_out(text):
+        return []  # a person is handling this chat; STOP still works
     state = conv["state"]
     state["lang"] = nlu.language(text, state.get("lang", "en"))
     try:
