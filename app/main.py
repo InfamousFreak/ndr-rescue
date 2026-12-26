@@ -1,5 +1,7 @@
 import asyncio
 import hashlib
+import json
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
@@ -22,7 +24,6 @@ def client(api_key):
 
 async def retry_pending(interval=30):
     """Finish writes that were still uncertain, reusing their original keys."""
-    import json
     while True:
         await asyncio.sleep(interval)
         for w in store.pending_writes():
@@ -33,11 +34,21 @@ async def retry_pending(interval=30):
                 print("retry_pending failed:", type(e).__name__)
 
 
+async def reminders(interval=30):
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            agent.remind(store, time.time(), config.REMINDER_MINUTES * 60)
+        except Exception as e:
+            print("reminders failed:", type(e).__name__)
+
+
 @asynccontextmanager
 async def lifespan(app):
-    worker = asyncio.create_task(retry_pending())
+    workers = [asyncio.create_task(retry_pending()), asyncio.create_task(reminders())]
     yield
-    worker.cancel()
+    for w in workers:
+        w.cancel()
 
 
 app = FastAPI(title="NDR rescue", lifespan=lifespan)
@@ -74,8 +85,20 @@ async def start(body: Start):
     if not ndr:
         raise HTTPException(404, "No NDR for that AWB")
     tenant = hashlib.sha256(body.tms_api_key.encode()).hexdigest()[:16]
+    opted_out = store.is_opted_out(tenant, agent.phone_hash(ndr))
+    if not opted_out:
+        try:
+            opted_out = (await client(body.tms_api_key).shipment(body.awb)).get("opted_out", False)
+        except (TMSError, TMSUnavailable):
+            pass
     cid = store.create_conversation(body.awb, tenant, body.tms_api_key, ndr)
-    text = agent.opening(ndr)
+    if opted_out:
+        store.set_status(cid, "opted_out")
+        store.add_event(tenant, body.awb, "not_contacted", "opted out")
+        return {"conversation_id": cid, "messages": []}
+    conv = store.conversation(cid)
+    text = agent.opening(conv)
+    store.save_state(cid, conv["state"])
     store.add_message(cid, "agent", text)
     store.add_event(tenant, body.awb, "conversation_started", ndr["reason_code"])
     return {"conversation_id": cid, "messages": [{"text": text}]}

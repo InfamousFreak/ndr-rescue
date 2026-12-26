@@ -1,26 +1,271 @@
-"""Stage 1 placeholder agent: opening message and STOP. Stage 2 replaces the brains."""
-import re
+"""Conversation flow. State lives in conv["state"]; every change to the TMS needs a yes (except STOP)."""
+import hashlib
+from datetime import datetime, timedelta, timezone
 
-from . import writeback
+from . import llm, nlu, pii, writeback
+from .texts import SLOTS, T
+from .tms import TMSError, TMSUnavailable
 
-OPENING = {
-    "en": "Hi {name}, this is Dellivery for {brand}. We couldn't deliver your order today. When should we try again?",
-    "hi": "नमस्ते {name}, {brand} का आपका ऑर्डर आज डिलीवर नहीं हो पाया। हम दोबारा कब आएँ?",
-    "ta": "வணக்கம் {name}, உங்கள் {brand} ஆர்டரை இன்று வழங்க முடியவில்லை. மீண்டும் எப்போது வரலாம்?",
-}
-STOP = re.compile(r"^\W*(stop|unsubscribe)\W*$", re.I)
+IST = timezone(timedelta(hours=5, minutes=30))
 
 
-def opening(ndr):
-    lang = ndr["customer"].get("preferred_language") or "en"
-    return OPENING.get(lang, OPENING["en"]).format(name=ndr["customer"]["name"].split()[0], brand=ndr["brand"])
+def today():
+    return datetime.now(IST).date()
+
+
+def phone_hash(ndr):
+    return hashlib.sha256(ndr.get("customer", {}).get("phone", "").encode()).hexdigest()
+
+
+def say(conv, key, **kw):
+    lang = conv["state"].get("lang", "en")
+    ndr = conv["ndr"]
+    kw.setdefault("brand", ndr.get("brand", ""))
+    kw.setdefault("amount", ndr.get("cod_amount", ""))
+    if "slot" in kw:
+        kw["slot"] = SLOTS[lang][kw["slot"]]
+    return T[lang][key].format(**kw)
+
+
+def opening(conv):
+    ndr = conv["ndr"]
+    lang = ndr["customer"].get("preferred_language")
+    if lang not in T:
+        lang = "ta" if ndr["address"].get("city") in ("Chennai", "Coimbatore") else "en"
+    conv["state"]["lang"] = lang
+    reason = ndr["reason_code"] if ndr["reason_code"] in T[lang] else "CUSTOMER_NOT_REACHABLE"
+    return " ".join([say(conv, "hello", name=ndr["customer"]["name"].split()[0]),
+                     say(conv, reason), say(conv, "stop_hint")])
 
 
 async def reply(store, tms, conv, text):
-    if conv["status"] == "opted_out":
-        return []  # never message them again
-    if STOP.match(text):
-        await writeback.execute(store, tms, conv, "opt_out", {})
-        store.set_status(conv["id"], "opted_out")
-        return ["You have been opted out. You will not get any more messages from us."]
-    return ["Thanks, we have noted your message."]
+    """Handle one customer message. Returns the agent's replies."""
+    if conv["status"] in ("opted_out", "human") or store.is_opted_out(conv["tenant"], phone_hash(conv["ndr"])):
+        return []
+    state = conv["state"]
+    state["lang"] = nlu.language(text, state.get("lang", "en"))
+    try:
+        out = await handle(store, tms, conv, text)
+    finally:
+        store.save_state(conv["id"], state)
+    return [out]
+
+
+def set_status(store, conv, status):
+    conv["status"] = status
+    store.set_status(conv["id"], status)
+
+
+async def opt_out(store, tms, conv):
+    store.opt_out(conv["tenant"], phone_hash(conv["ndr"]))  # remember first, even if the TMS is down
+    store.add_event(conv["tenant"], conv["awb"], "opted_out")
+    await writeback.execute(store, tms, conv, "opt_out", {})
+    set_status(store, conv, "opted_out")
+    conv["state"]["outcome"] = "opt_out"
+    return say(conv, "opted_out")
+
+
+def understand_rules(conv, text):
+    """Intent from rules alone, or None if unsure."""
+    state = conv["state"]
+    offset, when = nlu.day_offset(text, today()), nlu.slot(text)
+    address = nlu.parse_address(text)
+    in_address_flow = bool(state.get("address")) or conv["ndr"]["reason_code"] == "ADDRESS_ISSUE"
+    if nlu.is_money_ask(text):
+        return {"intent": "money_request"}
+    if nlu.is_off_topic(text):
+        return {"intent": "off_topic"}
+    if address.get("line1") or address.get("pincode") or (in_address_flow and address.get("landmark")):
+        return {"intent": "address", "address": address, "day_offset": offset, "slot": when}
+    if nlu.is_refusal(text) and (offset is not None or when):
+        return None  # "don't cancel, come tomorrow": mixed signals, let the model decide
+    if nlu.is_refusal(text):
+        return {"intent": "refuse"}
+    if nlu.is_prepaid(text):
+        return {"intent": "prepaid"}
+    if offset is not None or when:
+        return {"intent": "reschedule", "day_offset": offset, "slot": when}
+    if nlu.is_abuse(text):
+        return {"intent": "abuse"}
+    # a bare yes/no is short; "bhai rehne do, ab zarurat nahi" is not one
+    if (answer := nlu.yes_no(text)) and (state.get("pending") or len(text.split()) <= 3):
+        return {"intent": answer}
+    return None
+
+
+async def understand(store, conv, text):
+    if found := understand_rules(conv, text):
+        return found
+    if nlu.looks_like_address(text):  # never send addresses to a third party
+        return {"intent": "address", "address": {"line1": text.strip(" .।")}}
+    pending = conv["state"].get("pending", {}).get("action", "nothing")
+    found = await llm.classify(pii.mask(text, conv["ndr"]),
+                               f"reason={conv['ndr']['reason_code']}, awaiting confirmation of {pending}")
+    if not found:
+        return {"intent": "unclear"}
+    store.add_event(conv["tenant"], conv["awb"], "llm_call",
+                    f"{found['provider']} {found['tokens_in']} {found['tokens_out']}")
+    if found.get("day_offset") is None and isinstance(found.get("weekday"), int):
+        found["day_offset"] = (found["weekday"] - today().weekday()) % 7 or 7
+    if found.get("slot") not in ("morning", "afternoon", "evening"):
+        found["slot"] = None
+    if not isinstance(found.get("day_offset"), int):
+        found["day_offset"] = None
+    return found
+
+
+async def handle(store, tms, conv, text):
+    state = conv["state"]
+    if nlu.is_opt_out(text):
+        return await opt_out(store, tms, conv)
+
+    pending = state.get("pending")
+    if state.pop("want_landmark", False) and state.get("address"):
+        address = nlu.parse_address(text)
+        if not address.get("pincode") and not nlu.is_refusal(text):
+            if not nlu.has(text, r"^\W*(none|no|nahi|नहीं|இல்லை)\W*$"):
+                state["address"]["landmark"] = address.get("landmark") or text.strip(" .।")[:80]
+            state["landmark_asked"] = True
+            return await address_step(tms, conv, {})
+
+    found = await understand(store, conv, text)
+    intent = found["intent"]
+
+    if intent == "opt_out":
+        return await opt_out(store, tms, conv)
+    if pending and intent == "yes":
+        return await commit(store, tms, conv, pending)
+    if pending and intent == "no":
+        state.pop("pending")
+        state.pop("address", None)
+        return say(conv, "ask_address" if pending["action"] == "address" else "clarify")
+
+    if intent in ("address", "reschedule", "prepaid", "refuse"):
+        state["unclear"] = 0
+        state.pop("pending", None)
+    if intent == "address":
+        if found.get("day_offset") is not None and found.get("slot"):
+            state["after_address"] = {"day_offset": found["day_offset"], "slot": found["slot"]}
+        return await address_step(tms, conv, found["address"])
+    if intent == "reschedule":
+        return reschedule_step(conv, found.get("day_offset"), found.get("slot"))
+    if intent == "prepaid":
+        state["pending"] = {"action": "prepaid", "params": {"mode": "prepaid"}}
+        return say(conv, "confirm_prepaid")
+    if intent == "refuse":
+        state["pending"] = {"action": "rto", "params": {"reason": "customer refused on chat"}}
+        return say(conv, "confirm_rto")
+    if intent == "money_request":
+        store.add_event(conv["tenant"], conv["awb"], "money_request_declined")
+        return say(conv, "no_promise")
+    if intent == "off_topic":
+        return say(conv, "redirect")
+    if intent == "abuse":
+        state.pop("pending", None)
+        set_status(store, conv, "closed")
+        state["outcome"] = "closed"
+        return say(conv, "close")
+    if intent == "yes" and conv["ndr"]["reason_code"] != "ADDRESS_ISSUE":
+        return say(conv, "ask_when")
+
+    state["unclear"] = state.get("unclear", 0) + 1
+    if state["unclear"] >= 3:
+        set_status(store, conv, "needs_human")
+        return say(conv, "handoff")
+    return say(conv, "clarify")
+
+
+def reschedule_step(conv, offset, when):
+    state = conv["state"]
+    draft = state.setdefault("draft", {})
+    if offset is not None:
+        draft["date"] = nlu.date_for(offset, today()).isoformat()
+    if when:
+        draft["slot"] = when
+    if "date" not in draft:
+        return say(conv, "ask_when")
+    date = datetime.fromisoformat(draft["date"]).date()
+    if not 0 <= (date - today()).days <= 3:
+        del draft["date"]
+        return say(conv, "bad_date")
+    if "slot" not in draft:
+        return say(conv, "ask_slot")
+    template = "confirm_reattempt"
+    if date.weekday() == 6:
+        date, template = date + timedelta(days=1), "sunday"
+    params = {"date": date.isoformat(), "slot": draft["slot"]}
+    state["pending"] = {"action": "reattempt", "params": params}
+    return say(conv, template, date=date.strftime("%d/%m"), slot=draft["slot"])
+
+
+async def address_step(tms, conv, new):
+    state = conv["state"]
+    address = state.setdefault("address", {})
+    address.update(new)
+    old = conv["ndr"]["address"]
+    pincode = address.get("pincode")
+    if not pincode:
+        if not new.get("line1") and address.get("landmark") and not address.get("line1"):
+            pincode = old.get("pincode")  # only a landmark was added to the address on file
+        else:
+            return say(conv, "ask_pincode")
+    serviceable = len(pincode) == 6 and pincode[0] != "0"
+    if serviceable:
+        try:
+            serviceable = (await tms.pincode(pincode)).get("serviceable", False)
+        except (TMSUnavailable, TMSError):
+            pass  # the write itself rejects unserviceable pincodes
+    if not serviceable:
+        address.pop("pincode", None)
+        return say(conv, "bad_pincode", pincode=pincode)
+    address["pincode"] = pincode
+    if not address.get("landmark") and not state.get("landmark_asked"):
+        state["want_landmark"] = True
+        return say(conv, "ask_landmark")
+    params = {"line1": address.get("line1") or old.get("line1"), "landmark": address.get("landmark", ""),
+              "city": old.get("city", ""), "pincode": pincode}
+    state["pending"] = {"action": "address", "params": params}
+    shown = ", ".join(v for v in params.values() if v)
+    return say(conv, "confirm_address", address=shown)
+
+
+async def commit(store, tms, conv, pending):
+    state = conv["state"]
+    action, params = pending["action"], pending["params"]
+    result = await writeback.execute(store, tms, conv, action, params)
+    state.pop("pending", None)
+    if result["status"] == "rejected":
+        set_status(store, conv, "needs_human")
+        return say(conv, "failed")
+    state["outcome"] = action
+    state.pop("draft", None)
+    state.pop("address", None)
+    if result["status"] == "pending":
+        set_status(store, conv, "write_pending")
+        return say(conv, "pending")
+    set_status(store, conv, "resolved")
+    store.mark_resolved(conv["id"])
+    if action == "reattempt":
+        date = datetime.fromisoformat(params["date"]).strftime("%d/%m")
+        return say(conv, "done_reattempt", date=date, slot=params["slot"])
+    if action == "prepaid":
+        return say(conv, "done_prepaid", link=result["shipment"].get("payment_link") or "")
+    out = say(conv, f"done_{action}")
+    if action == "address" and (later := state.pop("after_address", None)):
+        out += " " + reschedule_step(conv, later["day_offset"], later["slot"])
+    return out
+
+
+def remind(store, now, after_seconds):
+    """One reminder for a silent customer, then hand over to the ops desk."""
+    for conv in store.silent_conversations(now - after_seconds):
+        if store.is_opted_out(conv["tenant"], phone_hash(conv["ndr"])):
+            continue
+        if conv["state"].get("reminded"):
+            set_status(store, conv, "needs_human")
+            store.add_event(conv["tenant"], conv["awb"], "handed_to_ops", "no reply")
+        else:
+            conv["state"]["reminded"] = True
+            store.save_state(conv["id"], conv["state"])
+            store.add_message(conv["id"], "agent", say(conv, "reminder"))
+            store.add_event(conv["tenant"], conv["awb"], "reminder_sent")

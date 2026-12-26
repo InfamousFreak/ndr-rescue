@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE TABLE IF NOT EXISTS writes(
   key TEXT PRIMARY KEY, tenant TEXT, awb TEXT, conversation_id TEXT, action TEXT, params TEXT,
   status TEXT, response TEXT, at REAL);
+CREATE TABLE IF NOT EXISTS optouts(tenant TEXT, phone_hash TEXT, PRIMARY KEY(tenant, phone_hash));
+CREATE TABLE IF NOT EXISTS resolved(conversation_id TEXT PRIMARY KEY, at REAL);
 """
 
 
@@ -44,6 +46,26 @@ class Store:
 
     def set_status(self, cid, status):
         self.db.execute("UPDATE conversations SET status=? WHERE id=?", (status, cid))
+
+    def save_state(self, cid, state):
+        self.db.execute("UPDATE conversations SET state=? WHERE id=?", (json.dumps(state), cid))
+
+    def opt_out(self, tenant, phone_hash):
+        self.db.execute("INSERT OR IGNORE INTO optouts VALUES(?,?)", (tenant, phone_hash))
+
+    def is_opted_out(self, tenant, phone_hash):
+        return bool(self._one("SELECT 1 x FROM optouts WHERE tenant=? AND phone_hash=?", tenant, phone_hash))
+
+    def mark_resolved(self, cid):
+        self.db.execute("INSERT OR IGNORE INTO resolved VALUES(?,?)", (cid, time.time()))
+
+    def silent_conversations(self, before):
+        """Open chats where the customer never replied and our last message is old."""
+        rows = self._all(
+            "SELECT c.id FROM conversations c JOIN messages m ON m.conversation_id=c.id "
+            "WHERE c.status='open' GROUP BY c.id "
+            "HAVING MAX(m.at) <= ? AND SUM(m.sender='customer') = 0", before)
+        return [self.conversation(r["id"]) for r in rows]
 
     def add_message(self, cid, sender, text):
         self.db.execute("INSERT INTO messages(conversation_id,sender,text,at) VALUES(?,?,?,?)",
